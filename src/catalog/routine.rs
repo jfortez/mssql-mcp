@@ -156,14 +156,12 @@ impl RoutineDefinitionPlan {
                 next_offset: window.next_offset,
             }
         } else {
-            // Every chunk carries at least `DEFINITION_CHUNK_PAIR_SAFE` units, so
-            // this bound covers the requested window plus the one unit a
-            // pair-safe page may add.
-            let chunk_bound = window
-                .length
-                .saturating_add(2)
-                .div_ceil(DEFINITION_CHUNK_PAIR_SAFE)
-                .saturating_add(1);
+            // Every chunk but the last carries at least
+            // `DEFINITION_CHUNK_PAIR_SAFE` units, and the last one only runs short
+            // at the end of the definition, where the page cannot extend past it.
+            // This bound therefore covers the requested window plus the one unit
+            // a pair-safe page may add, without fetching a whole spare chunk.
+            let chunk_bound = chunk_bound(window);
             let mut statement = self.chunks.clone();
             statement.parameters[0] = Value::from(module.identity.object_id);
             statement.parameters[1] = Value::from(window.start);
@@ -294,6 +292,20 @@ fn definition_limit(limit: Option<u16>) -> Result<u16, &'static str> {
         return Err(LIMIT_ERROR);
     }
     Ok(limit)
+}
+
+/// Rows the chunk query must fetch to serve `window`.
+///
+/// Every chunk but the last delivers at least [`DEFINITION_CHUNK_PAIR_SAFE`]
+/// units, and the last one only runs short at the end of the definition, where
+/// the page cannot extend past it. The bound therefore covers the page, the one
+/// unit a page may back up to its pair's high half, and the one unit it may add
+/// for a trailing pair.
+fn chunk_bound(window: DefinitionWindow) -> u32 {
+    window
+        .length
+        .saturating_add(2)
+        .div_ceil(DEFINITION_CHUNK_PAIR_SAFE)
 }
 
 fn definition_window(
@@ -629,6 +641,32 @@ mod tests {
         assert_eq!(served.definition.encode_utf16().count(), 800);
         assert_eq!(served.offset, 0);
         assert_eq!(served.next_offset, Some(800));
+    }
+
+    #[test]
+    fn the_chunk_bound_covers_the_widest_pair_safe_page() {
+        for length in 1..=u32::from(MAX_DEFINITION_PAGE) {
+            let window = DefinitionWindow {
+                start: 0,
+                length,
+                next_offset: None,
+                truncated: false,
+            };
+            let bound = chunk_bound(window);
+            assert!(
+                u64::from(bound) * u64::from(DEFINITION_CHUNK_PAIR_SAFE) >= u64::from(length) + 2,
+                "a {length}-unit page needs at most {bound} chunks of {DEFINITION_CHUNK_PAIR_SAFE} units"
+            );
+            assert!(
+                bound <= 100,
+                "the chunk bound {bound} must stay inside the read row cap, for a {length}-unit page"
+            );
+        }
+        assert_eq!(chunk_bound(definition_window(3_161, 0, 1).unwrap()), 1);
+        assert_eq!(
+            chunk_bound(definition_window(40_000, 0, 20_000).unwrap()),
+            20
+        );
     }
 
     #[test]
