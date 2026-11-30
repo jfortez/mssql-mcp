@@ -749,6 +749,15 @@ fn sanitize_message<S: AsRef<str>>(
     }
 }
 
+/// Prepare tool-authored diagnostic text for the client boundary.
+///
+/// The text is never raw driver text, but it can echo values the server chose
+/// (column names, type codes), so it goes through the same normalization,
+/// connection-detail refusal and length cap as a driver message.
+pub(crate) fn sanitize_diagnostic(text: &str) -> String {
+    sanitize_message(0, text, std::iter::empty::<&str>())
+}
+
 fn contains_connection_details(text: &str) -> bool {
     const FIELDS: &[&str] = &[
         "password",

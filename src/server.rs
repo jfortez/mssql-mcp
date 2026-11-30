@@ -19,7 +19,7 @@ use crate::catalog::{
     DependencyColumns, ObjectDependencies, RoutineDefinition, SchemaMap, SearchObjects, TableStats,
 };
 use crate::config::{Mode, Settings, Transport};
-use crate::database::{Database, DbError, Outcome, SqlError};
+use crate::database::{Database, DbError, Outcome, SqlError, sanitize_diagnostic};
 use crate::query::Query;
 use crate::schema::{Catalog, ExploreSchema};
 use crate::statement::{
@@ -395,7 +395,7 @@ impl ToolError {
     fn unexpected_shape(message: String) -> Self {
         Self {
             code: UNRECOGNIZED_RESULT,
-            message,
+            message: sanitize_diagnostic(&message),
             action: "inspect the statement and returned result sets",
             retryable: false,
             mutation_outcome: None,
