@@ -442,7 +442,7 @@ fn tools_expose_object_input_schemas() {
 }
 
 #[test]
-fn a_mutation_without_a_trusted_channel_is_refused_without_connecting() {
+fn a_mutation_without_the_form_capability_is_refused_without_connecting() {
     // Port 1 is a closed loopback port: a reached database layer would report
     // connection_failed or timeout, so approval_unavailable proves the gate
     // refused before connecting.

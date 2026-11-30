@@ -69,7 +69,7 @@ struct Server {
 }
 
 impl Server {
-    fn start(mode: &str, port: u16, yolo: bool, elicitation: bool, trust: bool) -> Self {
+    fn start(mode: &str, port: u16, yolo: bool, elicitation: bool) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_mssql-mcp"));
         support::clear_env(&mut command)
             .env("MSSQL_USER", "sa")
@@ -91,9 +91,6 @@ impl Server {
             .stderr(Stdio::piped());
         if yolo {
             command.arg("--yolo");
-        }
-        if trust {
-            command.arg("--trust-elicitation");
         }
         let mut child = command.spawn().expect("spawn MCP server");
         let stdin = child.stdin.take().expect("server stdin");
@@ -354,7 +351,7 @@ fn approval_unavailable(result: &Value) -> &Value {
 fn read_mode_never_exposes_or_connects_for_mutations_even_with_yolo() {
     for yolo in [false, true] {
         let peer = CountingPeer::start();
-        let mut server = Server::start("read", peer.port, yolo, false, false);
+        let mut server = Server::start("read", peer.port, yolo, false);
         let tools = server.tool_names();
         for (name, arguments) in [
             ("query", json!({"sql": "SELECT 1"})),
@@ -410,7 +407,7 @@ fn untrusted_ddl_never_connects() {
     ];
     for mode in ["write", "both"] {
         let peer = CountingPeer::start();
-        let mut server = Server::start(mode, peer.port, false, false, false);
+        let mut server = Server::start(mode, peer.port, false, false);
         for sql in ddl {
             let result = server.call_tool("query", json!({"sql": sql}));
             let error = tool_error(&result);
@@ -452,10 +449,10 @@ fn untrusted_ddl_never_connects() {
 }
 
 #[test]
-fn query_without_a_trusted_channel_is_refused_in_write_and_both() {
+fn query_without_the_form_capability_is_refused_in_write_and_both() {
     for mode in ["write", "both"] {
         let peer = CountingPeer::start();
-        let mut server = Server::start(mode, peer.port, false, false, false);
+        let mut server = Server::start(mode, peer.port, false, false);
         let sql = format!("SELECT '{SQL_MARKER}' AS [marker]");
         let result = server.call_tool("query", json!({"sql": sql}));
         approval_unavailable(&result);
@@ -481,23 +478,11 @@ fn query_without_a_trusted_channel_is_refused_in_write_and_both() {
     }
 }
 
-#[test]
-fn an_advertised_capability_without_the_trust_flag_fails_closed() {
-    let peer = CountingPeer::start();
-    let mut server = Server::start("both", peer.port, false, true, false);
-    // The response helper fails on any unsolicited server request, so this
-    // also proves the server did not ask the client to approve anything.
-    let result = server.call_tool("query", json!({"sql": "SELECT 1"}));
-    approval_unavailable(&result);
-    thread::sleep(CONNECTION_GRACE);
-    assert_eq!(peer.attempts(), 0, "a capability is not an approval");
-    assert_eq!(server.audit_record("query")["approval"], "unavailable");
-}
 
 #[test]
 fn relay_arguments_are_rejected_before_the_gate() {
     let peer = CountingPeer::start();
-    let mut server = Server::start("write", peer.port, false, false, false);
+    let mut server = Server::start("write", peer.port, false, false);
     for arguments in [
         json!({
             "sql": "DROP PROCEDURE dbo.usp_sum",
@@ -531,7 +516,7 @@ fn relay_arguments_are_rejected_before_the_gate() {
 #[test]
 fn declining_the_query_prompt_refuses_before_connecting() {
     let peer = CountingPeer::start();
-    let mut server = Server::start("write", peer.port, false, true, true);
+    let mut server = Server::start("write", peer.port, false, true);
     let id = server.begin_tool_call("query", json!({"sql": "SELECT 1"}));
     let request = server.await_elicitation();
     server.answer(&request, json!({"action": "decline"}));
@@ -553,7 +538,7 @@ fn declining_the_query_prompt_refuses_before_connecting() {
 fn yolo_forwards_the_batch_to_the_database_layer() {
     for mode in ["write", "both"] {
         let (port, _peer) = support::dropping_peer();
-        let mut server = Server::start(mode, port, true, false, false);
+        let mut server = Server::start(mode, port, true, false);
         let sql = format!("SELECT '{SQL_MARKER}' AS [marker]");
         let result = server.call_tool("query", json!({"sql": sql}));
         let error = tool_error(&result);
@@ -580,7 +565,7 @@ fn yolo_forwards_the_batch_to_the_database_layer() {
 #[test]
 fn the_prompt_carries_the_exact_batch_and_reaches_the_database_after_approval() {
     let (port, _peer) = support::dropping_peer();
-    let mut server = Server::start("write", port, false, true, true);
+    let mut server = Server::start("write", port, false, true);
     let sql = format!(
         "UPDATE dbo.Items SET [label] = '{SQL_MARKER}' WHERE [id] = 42;\nSELECT 1; -- trailing"
     );
@@ -592,6 +577,10 @@ fn the_prompt_carries_the_exact_batch_and_reaches_the_database_after_approval() 
     assert!(
         message.contains(&sql),
         "the prompt must carry the exact batch text: {message}"
+    );
+    assert!(
+        !message.contains("```"),
+        "the plain-text form must not show Markdown fences: {message}"
     );
     for leaked in [PASSWORD, HOST, "test-password"] {
         assert!(
@@ -631,7 +620,7 @@ fn the_prompt_carries_the_exact_batch_and_reaches_the_database_after_approval() 
 #[test]
 fn invalid_arguments_are_rejected_before_the_gate() {
     let peer = CountingPeer::start();
-    let mut server = Server::start("write", peer.port, false, true, true);
+    let mut server = Server::start("write", peer.port, false, true);
     for (arguments, message, code) in [
         (
             json!({"sql": "   "}),
