@@ -338,9 +338,9 @@ fn mutations_fail_closed_over_http_without_yolo() {
     assert_eq!(error["mutation_outcome"], "not_attempted", "{result}");
     assert_eq!(error["retryable"], false, "{result}");
     assert!(
-        error["action"].as_str().is_some_and(
-            |action| action.contains("elicitation") && action.contains("--yolo")
-        ),
+        error["action"]
+            .as_str()
+            .is_some_and(|action| action.contains("elicitation") && action.contains("--yolo")),
         "the refusal must name the operator choices: {result}"
     );
     let reply = result.to_string();
