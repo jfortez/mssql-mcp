@@ -5,6 +5,14 @@
 //! cannot be returned in one cell. The definition is fetched in safe chunks and
 //! concatenated into the requested character window; `next_offset` is the only
 //! end-of-definition signal and `truncated` says that more text remains.
+//!
+//! Neither a chunk boundary nor a page boundary ever splits a surrogate pair:
+//! the chunk query moves a cut one unit back when a 1,024-unit chunk would end
+//! on a high surrogate, and a page that would end between the two units of a
+//! pair serves the pair together. Consecutive pages therefore reproduce the
+//! stored definition exactly.
+
+use std::str::FromStr;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -23,6 +31,10 @@ const DEFAULT_DEFINITION_PAGE: u16 = 8_000;
 const MAX_DEFINITION_PAGE: u16 = 20_000;
 /// Matches the read layer's per-cell bound, so no chunk is ever clipped.
 const DEFINITION_CHUNK: u32 = 1_024;
+/// One unit below [`DEFINITION_CHUNK`]: the chunk length used when a 1,024-unit
+/// cut would land between the two units of a surrogate pair.
+const DEFINITION_CHUNK_PAIR_SAFE: u32 = DEFINITION_CHUNK - 1;
+const CHUNK_COLUMNS: usize = 4;
 const LIMIT_ERROR: &str = "limit must be between 1 and 20000";
 
 /// Input for `routine_definition`.
@@ -81,21 +93,31 @@ impl RoutineDefinition {
         let mut binder = Binder::default();
         let object_parameter = binder.bind(Value::from(0i32))?;
         let start_parameter = binder.bind(Value::from(0u32))?;
+        let bound_parameter = binder.bind(Value::from(1u32))?;
         let chunk_parameter = binder.bind(Value::from(DEFINITION_CHUNK))?;
-        let count_parameter = binder.bind(Value::from(1u32))?;
+        let pair_parameter = binder.bind(Value::from(DEFINITION_CHUNK_PAIR_SAFE))?;
         let chunks = Statement::read(
             format!(
                 "WITH [chunks] AS ( \
-                   SELECT 0 AS [chunk] \
+                   SELECT 0 AS [chunk], [page].[start] AS [position], \
+                          CASE WHEN UNICODE(SUBSTRING([modules].definition, [page].[start] + {chunk_parameter}, 1)) BETWEEN 0xD800 AND 0xDBFF \
+                               THEN {pair_parameter} ELSE {chunk_parameter} END AS [length] \
+                   FROM sys.sql_modules AS [modules] \
+                   CROSS APPLY (SELECT {start_parameter} - CASE WHEN UNICODE(SUBSTRING([modules].definition, {start_parameter} + 1, 1)) BETWEEN 0xDC00 AND 0xDFFF \
+                                                               THEN 1 ELSE 0 END AS [start]) AS [page] \
+                   WHERE [modules].object_id = {object_parameter} \
                    UNION ALL \
-                   SELECT [chunk] + 1 FROM [chunks] WHERE [chunk] + 1 < {count_parameter} \
+                   SELECT [chunks].[chunk] + 1, [chunks].[position] + [chunks].[length], \
+                          CASE WHEN UNICODE(SUBSTRING([modules].definition, [chunks].[position] + [chunks].[length] + {chunk_parameter}, 1)) BETWEEN 0xD800 AND 0xDBFF \
+                               THEN {pair_parameter} ELSE {chunk_parameter} END \
+                   FROM [chunks] JOIN sys.sql_modules AS [modules] ON [modules].object_id = {object_parameter} \
+                   WHERE [chunks].[chunk] + 1 < {bound_parameter} \
                  ) \
                  SELECT CONVERT(nvarchar(20), [chunks].[chunk]) AS [chunk], \
-                        SUBSTRING([modules].definition, \
-                                  {start_parameter} + ([chunks].[chunk] * {chunk_parameter}) + 1, \
-                                  {chunk_parameter}) AS [definition] \
-                 FROM sys.sql_modules AS [modules] CROSS JOIN [chunks] \
-                 WHERE [modules].object_id = {object_parameter} \
+                        CONVERT(nvarchar(20), [chunks].[position]) AS [position], \
+                        CONVERT(nvarchar(20), [chunks].[length]) AS [length], \
+                        SUBSTRING([modules].definition, [chunks].[position] + 1, [chunks].[length]) AS [definition] \
+                 FROM [chunks] JOIN sys.sql_modules AS [modules] ON [modules].object_id = {object_parameter} \
                  ORDER BY [chunks].[chunk]"
             ),
             binder.parameters,
@@ -127,32 +149,46 @@ impl RoutineDefinitionPlan {
             &self.name,
         )?;
         let window = definition_window(module.definition_length, self.offset, self.limit)?;
-        let definition = if window.length == 0 {
-            String::new()
+        let served = if window.length == 0 {
+            ServedPage {
+                definition: String::new(),
+                offset: window.start,
+                next_offset: window.next_offset,
+            }
         } else {
-            let chunk_count = window.length.div_ceil(DEFINITION_CHUNK);
+            // Every chunk carries at least `DEFINITION_CHUNK_PAIR_SAFE` units, so
+            // this bound covers the requested window plus the one unit a
+            // pair-safe page may add.
+            let chunk_bound = window
+                .length
+                .saturating_add(2)
+                .div_ceil(DEFINITION_CHUNK_PAIR_SAFE)
+                .saturating_add(1);
             let mut statement = self.chunks.clone();
             statement.parameters[0] = Value::from(module.identity.object_id);
             statement.parameters[1] = Value::from(window.start);
-            statement.parameters[3] = Value::from(chunk_count);
-            statement.limit = usize::try_from(chunk_count)
-                .map_err(|_| RoutineDefinitionError::UnexpectedResult)?;
-            absorb_definition(
-                execute_read(database, statement)
+            statement.parameters[2] = Value::from(chunk_bound);
+            statement.limit = usize::try_from(chunk_bound).map_err(|_| {
+                shape(format!(
+                    "the chunk bound of {chunk_bound} rows exceeds this build's address space"
+                ))
+            })?;
+            assemble_page(
+                &execute_read(database, statement)
                     .await
                     .map_err(RoutineDefinitionError::from)?,
-                chunk_count,
-                window.length,
+                window,
+                module.definition_length,
             )?
         };
         Ok(RoutineDefinitionPage {
             object: module.identity,
             definition_length: module.definition_length,
-            offset: self.offset,
+            offset: served.offset,
             limit: self.limit,
-            next_offset: window.next_offset,
-            truncated: window.truncated,
-            definition,
+            next_offset: served.next_offset,
+            truncated: served.next_offset.is_some(),
+            definition: served.definition,
         })
     }
 }
@@ -166,15 +202,21 @@ pub enum RoutineDefinitionError {
     MissingObject { schema: String, name: String },
     /// The module exists, but `sys.sql_modules.definition` is NULL.
     DefinitionUnavailable { schema: String, name: String },
-    /// A catalog query returned a shape this build does not understand.
-    UnexpectedResult,
+    /// A catalog query returned a shape this build does not understand; `what`
+    /// names the actual problem so the caller can correct it.
+    UnexpectedShape { what: String },
 }
 
 impl From<CatalogError> for RoutineDefinitionError {
     fn from(error: CatalogError) -> Self {
         match error {
             CatalogError::Database(error) => Self::Database(error),
-            CatalogError::NotFound | CatalogError::UnexpectedResult => Self::UnexpectedResult,
+            CatalogError::NotFound => shape(
+                "the catalog helpers reported the resolved module as not found after the summary row was read",
+            ),
+            CatalogError::UnexpectedResult => {
+                shape("the summary row held a value the catalog helpers could not read")
+            }
         }
     }
 }
@@ -191,11 +233,16 @@ impl std::fmt::Display for RoutineDefinitionError {
                 formatter,
                 "definition for {schema}.{name} is NULL; the module may be encrypted or the login may lack VIEW DEFINITION"
             ),
-            Self::UnexpectedResult => {
-                formatter.write_str("catalog query returned an unexpected result")
-            }
+            Self::UnexpectedShape { what } => write!(
+                formatter,
+                "catalog query returned an unexpected result: {what}"
+            ),
         }
     }
+}
+
+fn shape(what: impl Into<String>) -> RoutineDefinitionError {
+    RoutineDefinitionError::UnexpectedShape { what: what.into() }
 }
 
 /// One character page of a routine definition.
@@ -204,7 +251,8 @@ pub struct RoutineDefinitionPage {
     pub object: ObjectIdentity,
     /// Total definition length in UTF-16 units.
     pub definition_length: u64,
-    /// Requested character offset.
+    /// UTF-16 unit the served page starts at: the requested offset, or one unit
+    /// earlier when the request landed on the low half of a surrogate pair.
     pub offset: u32,
     /// Requested page size in characters.
     pub limit: u16,
@@ -212,9 +260,18 @@ pub struct RoutineDefinitionPage {
     pub next_offset: Option<u32>,
     /// True when more of the definition remains; follow `next_offset`.
     pub truncated: bool,
-    /// The requested definition slice; concatenating every page reproduces the
-    /// stored definition exactly.
+    /// The requested definition slice. Chunk and page boundaries never split a
+    /// surrogate pair, so concatenating every page reproduces the stored
+    /// definition exactly.
     pub definition: String,
+}
+
+/// One assembled page and the units it actually covers.
+#[derive(Debug, PartialEq, Eq)]
+struct ServedPage {
+    definition: String,
+    offset: u32,
+    next_offset: Option<u32>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -244,7 +301,11 @@ fn definition_window(
     offset: u32,
     limit: u16,
 ) -> Result<DefinitionWindow, RoutineDefinitionError> {
-    let total = u32::try_from(total).map_err(|_| RoutineDefinitionError::UnexpectedResult)?;
+    let total = u32::try_from(total).map_err(|_| {
+        shape(format!(
+            "the summary query reported a definition length of {total} UTF-16 units, which exceeds the range this build can page"
+        ))
+    })?;
     let start = offset.min(total);
     let end = start.saturating_add(u32::from(limit)).min(total);
     let next_offset = (end < total).then_some(end);
@@ -262,7 +323,11 @@ fn resolve_module(
     name: &str,
 ) -> Result<ResolvedModule, RoutineDefinitionError> {
     if read.columns.len() != 7 {
-        return Err(RoutineDefinitionError::UnexpectedResult);
+        return Err(shape(format!(
+            "the summary query returned {} columns ({}), expected 7 (object_id, schema, name, type, type_desc, definition_length, has_definition)",
+            read.columns.len(),
+            read.columns.join(", ")
+        )));
     }
     if read.rows.is_empty() {
         return Err(RoutineDefinitionError::MissingObject {
@@ -270,19 +335,23 @@ fn resolve_module(
             name: name.to_owned(),
         });
     }
-    if read.rows.len() != 1 {
-        return Err(RoutineDefinitionError::UnexpectedResult);
+    if read.truncated || read.rows.len() != 1 {
+        return Err(shape("the summary query did not return one result set"));
     }
     let row = &read.rows[0];
-    let object_id = number::<i32>(row, 0)?;
-    let code = required_text(row, 3)?;
+    let object_id = summary_value::<i32>(row, 0, "object_id")?;
+    let code = summary_text(row, 3, "type")?;
     let identity = ObjectIdentity {
         id: format!("object:{object_id}"),
         object_id,
-        schema: required_text(row, 1)?,
-        name: required_text(row, 2)?,
-        object_type: object_type(&code).ok_or(RoutineDefinitionError::UnexpectedResult)?,
-        type_desc: required_text(row, 4)?,
+        schema: summary_text(row, 1, "schema")?,
+        name: summary_text(row, 2, "name")?,
+        object_type: object_type(&code).ok_or_else(|| {
+            shape(format!(
+                "the summary query reported object type code {code}, which this build does not know"
+            ))
+        })?,
+        type_desc: summary_text(row, 4, "type_desc")?,
     };
     if !flag(row, 6) {
         return Err(RoutineDefinitionError::DefinitionUnavailable {
@@ -292,36 +361,169 @@ fn resolve_module(
     }
     Ok(ResolvedModule {
         identity,
-        definition_length: number::<u64>(row, 5)?,
+        definition_length: summary_value::<u64>(row, 5, "definition_length")?,
     })
 }
 
-fn absorb_definition(
-    read: ReadOutput,
-    expected_chunks: u32,
-    expected_length: u32,
+fn summary_text(
+    row: &[Option<String>],
+    index: usize,
+    column: &str,
 ) -> Result<String, RoutineDefinitionError> {
-    let expected_chunks =
-        usize::try_from(expected_chunks).map_err(|_| RoutineDefinitionError::UnexpectedResult)?;
-    if read.truncated || read.columns.len() != 2 || read.rows.len() != expected_chunks {
-        return Err(RoutineDefinitionError::UnexpectedResult);
+    required_text(row, index).map_err(|_| {
+        shape(format!(
+            "the summary query returned no readable [{column}] value"
+        ))
+    })
+}
+
+fn summary_value<T: FromStr>(
+    row: &[Option<String>],
+    index: usize,
+    column: &str,
+) -> Result<T, RoutineDefinitionError> {
+    number::<T>(row, index).map_err(|_| {
+        shape(format!(
+            "the summary query returned no readable [{column}] value"
+        ))
+    })
+}
+
+/// Assemble one page from the chunk rows the recursive query returned.
+///
+/// Every row is validated before its text is joined, so a wrong chunk count,
+/// an out-of-order or non-contiguous chunk, a clipped cell, or a page that the
+/// rows do not cover is reported with the specific detail that went wrong.
+fn assemble_page(
+    read: &ReadOutput,
+    window: DefinitionWindow,
+    definition_length: u64,
+) -> Result<ServedPage, RoutineDefinitionError> {
+    if read.truncated {
+        return Err(shape("the chunk query was cut before every chunk arrived"));
     }
-    let mut definition = String::new();
+    if read.columns.len() != CHUNK_COLUMNS {
+        return Err(shape(format!(
+            "the chunk query returned {} columns ({}), expected {CHUNK_COLUMNS} (chunk, position, length, definition)",
+            read.columns.len(),
+            read.columns.join(", ")
+        )));
+    }
+    if read.rows.is_empty() {
+        return Err(shape("the chunk query returned no rows"));
+    }
+    let mut units: Vec<u16> = Vec::new();
+    let mut served_start: Option<u32> = None;
+    let mut previous_end = 0u32;
     for (index, row) in read.rows.iter().enumerate() {
-        let chunk = number::<u32>(row, 0)?;
-        if chunk != u32::try_from(index).map_err(|_| RoutineDefinitionError::UnexpectedResult)? {
-            return Err(RoutineDefinitionError::UnexpectedResult);
+        let parse = |column: usize, name: &str| {
+            number::<u32>(row, column).map_err(|_| {
+                shape(format!(
+                    "the chunk query returned no readable [{name}] value at row {index}"
+                ))
+            })
+        };
+        let chunk = parse(0, "chunk")?;
+        let position = parse(1, "position")?;
+        let length = parse(2, "length")?;
+        let expected_chunk = u32::try_from(index).map_err(|_| {
+            shape(format!(
+                "the chunk query returned more rows than this build can index, at row {index}"
+            ))
+        })?;
+        if chunk != expected_chunk {
+            return Err(shape(format!(
+                "the chunk query returned chunk {chunk} at row {index}, expected chunk {expected_chunk}"
+            )));
         }
-        if let Some(text) = optional_text(row, 1) {
-            definition.push_str(&text);
+        if !(1..=DEFINITION_CHUNK).contains(&length) {
+            return Err(shape(format!(
+                "chunk {index} at unit {position} reported a length of {length} UTF-16 units, expected 1 to {DEFINITION_CHUNK}"
+            )));
+        }
+        match served_start {
+            None => {
+                if position != window.start && position.saturating_add(1) != window.start {
+                    return Err(shape(format!(
+                        "the chunk query started at unit {position}, expected unit {} or one unit earlier",
+                        window.start
+                    )));
+                }
+                served_start = Some(position);
+            }
+            Some(_) if position != previous_end => {
+                return Err(shape(format!(
+                    "chunk {index} started at unit {position}, expected unit {previous_end} after the previous chunk"
+                )));
+            }
+            Some(_) => {}
+        }
+        previous_end = position.saturating_add(length);
+        let text = optional_text(row, 3);
+        let delivered = text
+            .as_deref()
+            .map_or(0, |text| text.encode_utf16().count());
+        let expected = definition_length
+            .saturating_sub(u64::from(position))
+            .min(u64::from(length));
+        if u64::try_from(delivered).unwrap_or(u64::MAX) != expected {
+            return Err(shape(format!(
+                "chunk {index} at unit {position} delivered {delivered} UTF-16 units, expected {expected}"
+            )));
+        }
+        if let Some(text) = text {
+            units.extend(text.encode_utf16());
         }
     }
-    let expected_length =
-        usize::try_from(expected_length).map_err(|_| RoutineDefinitionError::UnexpectedResult)?;
-    if definition.encode_utf16().count() != expected_length {
-        return Err(RoutineDefinitionError::UnexpectedResult);
+    let Some(served_start) = served_start else {
+        return Err(shape("the chunk query returned no rows"));
+    };
+    let requested_end = window.start.saturating_add(window.length);
+    let mut served_length = usize::try_from(requested_end.saturating_sub(served_start)).map_err(|_| {
+        shape(format!(
+            "the requested page ends at unit {requested_end}, which exceeds this build's address space"
+        ))
+    })?;
+    if served_length > units.len() {
+        return Err(shape(format!(
+            "the chunk query delivered {} UTF-16 units from unit {served_start}, but the page ends at unit {requested_end}",
+            units.len()
+        )));
     }
-    Ok(definition)
+    if u64::from(requested_end) < definition_length
+        && splits_a_surrogate_pair(&units, served_length)
+    {
+        served_length += 1;
+    }
+    let page = units.get(..served_length).unwrap_or(&units);
+    let definition = String::from_utf16(page).map_err(|_| {
+        shape(format!(
+            "the definition served from unit {served_start} holds an unpaired surrogate, so the stored module text is not valid UTF-16"
+        ))
+    })?;
+    let end = served_start.saturating_add(
+        u32::try_from(served_length).map_err(|_| {
+            shape(format!(
+                "the page from unit {served_start} is {served_length} UTF-16 units long, which exceeds the range this build can page"
+            ))
+        })?,
+    );
+    Ok(ServedPage {
+        definition,
+        offset: served_start,
+        next_offset: (u64::from(end) < definition_length).then_some(end),
+    })
+}
+
+/// True when the page ending at `end` would split a surrogate pair: the last
+/// served unit is a high surrogate and the next delivered unit is its low half.
+fn splits_a_surrogate_pair(units: &[u16], end: usize) -> bool {
+    match end.checked_sub(1).and_then(|last| units.get(last)) {
+        Some(last) if (0xD800..=0xDBFF).contains(last) => units
+            .get(end)
+            .is_some_and(|unit| (0xDC00..=0xDFFF).contains(unit)),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -334,6 +536,225 @@ mod tests {
 
     fn row(cells: &[&str]) -> Vec<Option<String>> {
         cells.iter().map(|cell| Some((*cell).to_owned())).collect()
+    }
+
+    /// Exact `dbo.spWorking` body captured from the live fixture
+    /// (`sys.sql_modules.definition` in the repro database): a CRLF header, 100
+    /// CRLF comment lines, the `SELECT` and `END`; 3,161 UTF-16 units, all ASCII.
+    fn working_body() -> String {
+        let mut body = String::from("CREATE PROCEDURE dbo.spWorking AS BEGIN\r\n");
+        for _ in 0..100 {
+            body.push_str("-- a fairly long comment line\r\n");
+        }
+        body.push_str("SELECT 1 AS ok;\r\nEND");
+        body
+    }
+
+    /// Exact `dbo.spSplitSurrogate` body captured from the live fixture:
+    /// 973 `a` characters, then the surrogate pair of U+1F600 on units 1,024 and
+    /// 1,025 (0-based 1,023 and 1,024).
+    fn split_surrogate_body() -> String {
+        let mut body = String::from("CREATE PROCEDURE dbo.spSplitSurrogate AS BEGIN /* ");
+        body.push_str(&"a".repeat(973));
+        body.push('\u{1F600}');
+        body.push_str(" */ SELECT 1 AS ok; END");
+        body
+    }
+
+    /// The UTF-16 units `start..end` of `body`, exactly as SQL Server stores them.
+    fn units(body: &str, start: usize, end: usize) -> String {
+        let units = body
+            .encode_utf16()
+            .skip(start)
+            .take(end - start)
+            .collect::<Vec<u16>>();
+        String::from_utf16(&units).expect("fixture text is valid UTF-16")
+    }
+
+    fn chunk_columns() -> Vec<String> {
+        ["chunk", "position", "length", "definition"]
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect()
+    }
+
+    fn chunk_row(chunk: u32, position: u32, length: u32, definition: &str) -> Vec<Option<String>> {
+        [
+            chunk.to_string(),
+            position.to_string(),
+            length.to_string(),
+            definition.to_owned(),
+        ]
+        .into_iter()
+        .map(Some)
+        .collect()
+    }
+
+    fn chunk_read(rows: Vec<Vec<Option<String>>>, truncated: bool) -> ReadOutput {
+        ReadOutput {
+            columns: chunk_columns(),
+            rows,
+            truncated,
+        }
+    }
+
+    fn shape_error(result: Result<ServedPage, RoutineDefinitionError>) -> String {
+        match result {
+            Err(RoutineDefinitionError::UnexpectedShape { what }) => what,
+            other => panic!("expected an unexpected-shape error, got {other:?}"),
+        }
+    }
+
+    /// The rows the chunk query returned for `dbo.spWorking`, page start 0 and a
+    /// chunk bound of 2: ordinals 0 and 1, positions 0 and 1,024, both 1,024
+    /// units long.
+    fn working_rows(body: &str) -> Vec<Vec<Option<String>>> {
+        vec![
+            chunk_row(0, 0, 1_024, &units(body, 0, 1_024)),
+            chunk_row(1, 1_024, 1_024, &units(body, 1_024, 2_048)),
+        ]
+    }
+
+    #[test]
+    fn reported_page_inside_the_first_chunk_returns_the_requested_text() {
+        let body = working_body();
+        assert_eq!(body.encode_utf16().count(), 3_161);
+        let served = assemble_page(
+            &chunk_read(working_rows(&body), false),
+            definition_window(3_161, 0, 800).expect("window"),
+            3_161,
+        )
+        .expect("the reported page is served");
+        assert_eq!(served.definition, units(&body, 0, 800));
+        assert_eq!(served.definition.encode_utf16().count(), 800);
+        assert_eq!(served.offset, 0);
+        assert_eq!(served.next_offset, Some(800));
+    }
+
+    #[test]
+    fn pages_never_split_a_surrogate_pair() {
+        let body = split_surrogate_body();
+        assert_eq!(body.encode_utf16().count(), 1_048);
+        // The chunks the query returned for page start 1,023 and 1,024: the
+        // first chunk ends one unit early, the second is empty past the end.
+        let rows = || {
+            vec![
+                chunk_row(0, 1_023, 1_024, &units(&body, 1_023, 1_048)),
+                chunk_row(1, 2_047, 1_024, ""),
+            ]
+        };
+
+        let pair = assemble_page(
+            &chunk_read(rows(), false),
+            definition_window(1_048, 1_023, 1).expect("pair window"),
+            1_048,
+        )
+        .expect("the pair is served together");
+        assert_eq!(pair.definition, "\u{1F600}");
+        assert_eq!(pair.definition.encode_utf16().count(), 2);
+        assert_eq!(pair.definition.chars().count(), 1);
+        assert_eq!(pair.offset, 1_023);
+        assert_eq!(pair.next_offset, Some(1_025));
+        assert!(!pair.definition.contains('\u{FFFD}'));
+
+        let page = assemble_page(
+            &chunk_read(rows(), false),
+            definition_window(1_048, 1_024, 10).expect("offset window"),
+            1_048,
+        )
+        .expect("a request on a low surrogate serves from its high half");
+        assert_eq!(page.definition, units(&body, 1_023, 1_034));
+        assert_eq!(page.definition.encode_utf16().count(), 11);
+        assert_eq!(page.offset, 1_023);
+        assert_eq!(page.next_offset, Some(1_034));
+        assert!(!page.definition.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn every_unexpected_chunk_shape_names_itself() {
+        let body = working_body();
+        let window = definition_window(3_161, 0, 800).expect("window");
+
+        let truncated = assemble_page(&chunk_read(working_rows(&body), true), window, 3_161);
+        assert!(
+            shape_error(truncated).contains("cut before every chunk arrived"),
+            "truncated read must name the cut"
+        );
+
+        let wrong_columns = assemble_page(
+            &ReadOutput {
+                columns: vec!["chunk".into(), "position".into()],
+                rows: vec![row(&["0", "0"])],
+                truncated: false,
+            },
+            window,
+            3_161,
+        );
+        let what = shape_error(wrong_columns);
+        assert!(what.contains("2 columns (chunk, position)"), "{what}");
+        assert!(what.contains("expected 4"), "{what}");
+
+        let no_rows = assemble_page(&chunk_read(Vec::new(), false), window, 3_161);
+        assert!(
+            shape_error(no_rows).contains("returned no rows"),
+            "an empty read must name the missing rows"
+        );
+
+        let wrong_ordinal = assemble_page(
+            &chunk_read(
+                vec![
+                    chunk_row(1, 0, 1_024, &units(&body, 0, 1_024)),
+                    chunk_row(2, 1_024, 1_024, &units(&body, 1_024, 2_048)),
+                ],
+                false,
+            ),
+            window,
+            3_161,
+        );
+        assert!(
+            shape_error(wrong_ordinal).contains("returned chunk 1 at row 0, expected chunk 0"),
+            "a wrong ordinal must name the row"
+        );
+
+        let non_contiguous = assemble_page(
+            &chunk_read(
+                vec![
+                    chunk_row(0, 0, 1_024, &units(&body, 0, 1_024)),
+                    chunk_row(1, 1_030, 1_024, &units(&body, 1_024, 2_048)),
+                ],
+                false,
+            ),
+            window,
+            3_161,
+        );
+        assert!(
+            shape_error(non_contiguous)
+                .contains("chunk 1 started at unit 1030, expected unit 1024"),
+            "a position gap must name both units"
+        );
+
+        let clipped = assemble_page(
+            &chunk_read(vec![chunk_row(0, 0, 1_024, &units(&body, 0, 10))], false),
+            window,
+            3_161,
+        );
+        assert!(
+            shape_error(clipped)
+                .contains("chunk 0 at unit 0 delivered 10 UTF-16 units, expected 1024"),
+            "a clipped cell must name delivered and expected units"
+        );
+
+        let uncovered = assemble_page(
+            &chunk_read(vec![chunk_row(0, 0, 1_024, &units(&body, 0, 1_024))], false),
+            definition_window(3_161, 0, 1_200).expect("wide window"),
+            3_161,
+        );
+        assert!(
+            shape_error(uncovered).contains(
+                "delivered 1024 UTF-16 units from unit 0, but the page ends at unit 1200"
+            ),
+            "a page past the delivered rows must name the coverage"
+        );
     }
 
     #[test]
@@ -362,34 +783,6 @@ mod tests {
             assert_eq!((empty.start, empty.length), (2_500, 0));
             assert_eq!(empty.next_offset, None);
             assert!(!empty.truncated);
-        }
-    }
-
-    #[test]
-    fn definition_chunks_are_reassembled_only_when_complete_and_ordered() {
-        let read = |rows: Vec<Vec<Option<String>>>, truncated| ReadOutput {
-            columns: vec!["chunk".into(), "definition".into()],
-            rows,
-            truncated,
-        };
-        assert_eq!(
-            absorb_definition(
-                read(vec![row(&["0", "abc"]), row(&["1", "def"])], false,),
-                2,
-                6,
-            ),
-            Ok("abcdef".to_owned())
-        );
-        for read in [
-            read(vec![row(&["0", "abc"]), row(&["1", "def"])], true),
-            read(vec![row(&["1", "abc"]), row(&["0", "def"])], false),
-            read(vec![row(&["0", "abc"])], false),
-            read(vec![row(&["0", "abc"]), row(&["1", "de"])], false),
-        ] {
-            assert_eq!(
-                absorb_definition(read, 2, 6),
-                Err(RoutineDefinitionError::UnexpectedResult)
-            );
         }
     }
 
@@ -463,6 +856,17 @@ mod tests {
         assert!(plan.summary.sql.contains("sys.sql_modules"));
         assert!(plan.summary.sql.contains("AS [definition_length]"));
         assert!(plan.chunks.sql.contains("SUBSTRING"));
+        assert!(plan.chunks.sql.contains("BETWEEN 0xD800 AND 0xDBFF"));
+        assert!(plan.chunks.sql.contains("BETWEEN 0xDC00 AND 0xDFFF"));
+        assert!(plan.chunks.sql.contains("AS [page]"));
+        assert!(plan.chunks.sql.contains("AS [length]"));
+        assert!(plan.chunks.sql.contains("ORDER BY [chunks].[chunk]"));
+        assert!(!plan.chunks.sql.contains(injection));
+        assert!(!plan.chunks.sql.contains("DROP TABLE"));
+        assert_eq!(
+            plan.chunks.parameters,
+            [0, 0, 1, 1_024, 1_023].map(Value::from).to_vec()
+        );
         assert_eq!(plan.limit, 20_000);
 
         for limit in [0, 20_001] {

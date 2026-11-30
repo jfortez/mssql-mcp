@@ -400,8 +400,8 @@ fn routine_definition_error(error: &RoutineDefinitionError) -> ToolError {
         RoutineDefinitionError::DefinitionUnavailable { .. } => {
             ToolError::definition_unavailable(error.to_string())
         }
-        RoutineDefinitionError::UnexpectedResult => {
-            ToolError::from_database(DbError::UnexpectedResult, false)
+        RoutineDefinitionError::UnexpectedShape { .. } => {
+            ToolError::unexpected_shape(error.to_string())
         }
     }
 }
@@ -512,6 +512,30 @@ mod tests {
         assert!(
             null["structuredContent"].get("mutation_outcome").is_none(),
             "a read must not report a mutation outcome: {null}"
+        );
+
+        let shape = wire(routine_definition_error(
+            &RoutineDefinitionError::UnexpectedShape {
+                what: "the chunk query returned 2 columns (chunk, position), expected 4 (chunk, position, length, definition)"
+                    .to_owned(),
+            },
+        ));
+        assert_eq!(shape["structuredContent"]["code"], UNRECOGNIZED_RESULT);
+        assert_eq!(shape["structuredContent"]["retryable"], false);
+        assert_eq!(
+            shape["structuredContent"]["action"],
+            "inspect the statement and returned result sets"
+        );
+        let message = shape["structuredContent"]["message"]
+            .as_str()
+            .expect("error message");
+        assert_eq!(
+            message,
+            "catalog query returned an unexpected result: the chunk query returned 2 columns (chunk, position), expected 4 (chunk, position, length, definition)"
+        );
+        assert!(
+            message.contains("2 columns (chunk, position)"),
+            "the detail text must survive: {message}"
         );
     }
 }
