@@ -2,3 +2,9 @@
 .env
 /odd/
 /.atl
+
+# local MCP client configs carrying the lab SA password
+.pi/
+.mcp.json
+opencode.json
+.probe/
