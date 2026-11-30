@@ -16,6 +16,22 @@ import uuid
 ROOT = Path(__file__).resolve().parent.parent
 SQLCMD = "/opt/mssql-tools18/bin/sqlcmd"
 
+WIDE_DEFINITION_HEADER = "CREATE PROCEDURE dbo.usp_wide_definition AS BEGIN /* "
+WIDE_DEFINITION_PADDING = 1023 - len(WIDE_DEFINITION_HEADER)
+# A body of 1,048 UTF-16 units with the U+1F600 pair on units 1,024/1,025: longer
+# than one chunk, and its 1,024-unit cut lands inside the pair, so one object
+# carries both failure modes of issue #6.
+WIDE_DEFINITION = (WIDE_DEFINITION_HEADER + "y" * WIDE_DEFINITION_PADDING
+                   + "\U0001F600" + " */ SELECT 1 AS ok; END")
+# Built inside SQL Server so the stored body holds a real surrogate pair and the
+# batch itself stays ASCII. `EXEC(...)` cannot take a `REPLICATE` call in its
+# argument list, so the text is assembled in a variable first.
+WIDE_DEFINITION_BATCH = (
+    f"DECLARE @wide nvarchar(max) = N'{WIDE_DEFINITION_HEADER}'"
+    f" + REPLICATE(N'y', {WIDE_DEFINITION_PADDING}) + NCHAR(0xD83D) + NCHAR(0xDE00)"
+    " + N' */ SELECT 1 AS ok; END'; EXEC(@wide);"
+)
+
 
 def command(*args, env=None, timeout=30, check=True):
     return subprocess.run(args, env=env, text=True, capture_output=True, timeout=timeout, check=check)
@@ -116,7 +132,11 @@ def fixture(image, *, network=None, reader_password=None):
                    ("alias type", "CREATE TYPE dbo.Nickname FROM nchar(6) NULL;", "McpFixture"),
                    ("types and relations", types_and_relations, "McpFixture"),
                    ("long definition", long_definition, "McpFixture"),
-                   ("definition grant", "GRANT VIEW DEFINITION ON dbo.usp_long_definition TO mcp_writer;", "McpFixture")]
+                   ("wide definition", WIDE_DEFINITION_BATCH, "McpFixture"),
+                   ("definition grant",
+                    "GRANT VIEW DEFINITION ON dbo.usp_long_definition TO mcp_writer;"
+                    " GRANT VIEW DEFINITION ON dbo.usp_wide_definition TO mcp_reader, mcp_writer;",
+                    "McpFixture")]
         for label, batch, db in batches:
             seeded = sql(name, sa, batch, db)
             if seeded.returncode:
@@ -361,6 +381,10 @@ def verify(binary, host, port, reader, writer):
             assert refused["code"] == "mode_unavailable", (statement, refused)
     print("PASS: read mode has no query tool at all")
 
+    with server(binary, host, port, "mcp_writer", writer, "read", trust=True) as client:
+        read_routine_definition(client)
+    print("PASS: routine_definition serves short pages and whole surrogate pairs through the real chunk query")
+
     with server(binary, host, port, "mcp_writer", writer, "both", trust=True, yolo=True) as client:
         assert client.tool("query", {"sql": "DELETE FROM probe.Doomed"}) == {"executed": True}
         assert client.tool("select_rows", {"table": {"schema": "probe", "name": "Doomed"}, "columns": ["id"]})["rows"] == []
@@ -419,6 +443,43 @@ def verify(binary, host, port, reader, writer):
                                                "filters": {"id": 1}})
         assert original["rows"] == [["1", "item 1"]], original
     print("PASS: typed projection, alias metadata, SQL diagnostics, row truncation and confirmed rollback")
+
+
+def utf16_units(text):
+    return len(text.encode("utf-16-le")) // 2
+
+
+def read_routine_definition(client):
+    wide = {"schema": "dbo", "name": "usp_wide_definition"}
+    assert utf16_units(WIDE_DEFINITION) == 1048, utf16_units(WIDE_DEFINITION)
+
+    # Pages shorter than a 1,024-unit chunk: the failure #6 reported.
+    served, offset, pages = "", 0, 0
+    while offset is not None:
+        page = client.tool("routine_definition", {"object": wide, "offset": offset, "limit": 800})
+        assert page["definition_length"] == 1048, page
+        assert page["offset"] == offset, page
+        assert "\ufffd" not in page["definition"], page
+        served += page["definition"]
+        offset, pages = page["next_offset"], pages + 1
+    assert pages == 2, pages
+    assert served == WIDE_DEFINITION, (served, WIDE_DEFINITION)
+
+    # The whole body in one page, past the chunk cut inside the pair.
+    whole = client.tool("routine_definition", {"object": wide, "limit": 8000})
+    assert whole["definition"] == WIDE_DEFINITION, whole
+    assert whole["next_offset"] is None and whole["truncated"] is False, whole
+
+    # No page starts or ends inside the pair.
+    pair = client.tool("routine_definition", {"object": wide, "offset": 1023, "limit": 1})
+    assert pair["definition"] == "\U0001F600", pair
+    assert (pair["offset"], pair["next_offset"]) == (1023, 1025), pair
+    low = client.tool("routine_definition", {"object": wide, "offset": 1024, "limit": 10})
+    assert (low["offset"], low["next_offset"]) == (1023, 1034), low
+    assert utf16_units(low["definition"]) == 11, low
+    assert low["definition"].startswith("\U0001F600"), low
+    tail = client.tool("routine_definition", {"object": wide, "offset": 1048, "limit": 10})
+    assert (tail["definition"], tail["next_offset"], tail["truncated"]) == ("", None, False), tail
 
 
 def verify_read_regressions(client, table):

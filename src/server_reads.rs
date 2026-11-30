@@ -537,5 +537,18 @@ mod tests {
             message.contains("2 columns (chunk, position)"),
             "the detail text must survive: {message}"
         );
+
+        // The detail can echo identifiers the server chose, so it crosses the
+        // same boundary check as a driver message and never relays a connection
+        // detail verbatim.
+        let shape = wire(routine_definition_error(
+            &RoutineDefinitionError::UnexpectedShape {
+                what: "the chunk query returned server=tcp:internal.host,1433".to_owned(),
+            },
+        ));
+        assert_eq!(
+            shape["structuredContent"]["message"],
+            "SQL Server diagnostic text omitted because it contains connection details"
+        );
     }
 }

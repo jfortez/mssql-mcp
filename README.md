@@ -312,7 +312,7 @@ Tool errors return `isError`, readable `content[0].text`, and `structuredContent
 | `query_failed` | SQL Server rejected the statement | `rolled_back` after confirming a generated mutation did not commit; omitted otherwise |
 | `query_failed` | connection or driver failed during execution | `unknown` |
 | `timeout` | the operation deadline elapsed | `unknown` |
-| `unrecognized_result` | unexpected result shape from the driver | omitted |
+| `unrecognized_result` | unexpected result shape from the driver or the catalog reader | omitted |
 | `mutation_rolled_back` | more than 100 rows would change | `rolled_back` |
 
 Only `database_busy` is `retryable`. If `mutation_outcome` is `unknown`, check the database before retrying. An unknown tool returns JSON-RPC `-32601` with `data.code: "unknown_tool"`.
