@@ -390,6 +390,19 @@ impl ToolError {
         }
     }
 
+    /// A catalog query returned a shape this build cannot read; `message` is the
+    /// full detail that names the unexpected part of the result.
+    fn unexpected_shape(message: String) -> Self {
+        Self {
+            code: UNRECOGNIZED_RESULT,
+            message,
+            action: "inspect the statement and returned result sets",
+            retryable: false,
+            mutation_outcome: None,
+            sql_error: None,
+        }
+    }
+
     fn into_result(self) -> CallToolResult {
         let mut structured = json!({
             "code": self.code,

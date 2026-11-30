@@ -478,7 +478,6 @@ fn query_without_the_form_capability_is_refused_in_write_and_both() {
     }
 }
 
-
 #[test]
 fn relay_arguments_are_rejected_before_the_gate() {
     let peer = CountingPeer::start();
