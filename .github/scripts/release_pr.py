@@ -17,6 +17,33 @@ NOTES_DIR = Path("releases")
 VERSION_PATTERN = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$", re.ASCII)
 REPOSITORY_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 MANIFEST_VERSION = re.compile(r'^version\s*=\s*"')
+CONVENTIONAL_SUBJECT = re.compile(
+    r"^(?P<kind>[a-z]+)(?:\((?P<scope>[^()]+)\))?!?:\s", re.ASCII
+)
+# The draft names the capability each commit belongs to, never the commit itself.
+NOTE_SECTIONS = (
+    ("What you can do", frozenset({"feat"})),
+    ("Fixes", frozenset({"fix", "perf"})),
+)
+NOTE_ORDER = ("What you can do", "Fixes", "Maintenance")
+NOTE_PROMPTS = {
+    "What you can do": "TODO: one line on what a user can now do, in behaviour terms.",
+    "Fixes": "TODO: the symptom that is gone and what the tool returns now.",
+    "Maintenance": (
+        "TODO: keep only the changes a user must act on (a dependency, the minimum "
+        "Rust version, configuration, a migration); delete this section when none applies."
+    ),
+}
+NOTE_NOTICE = (
+    "<!-- Draft for review: replace every TODO with the shipped behaviour and delete\n"
+    "this comment before merging. Merge commits and commit hashes are never listed. -->"
+)
+NOTE_CHECKS = (
+    "Each capability above shipped in `{revision}`; nothing outside it is claimed.",
+    "Every TODO is replaced and cross-checked with `git log --no-merges {revision}`.",
+    "Safety defaults were checked against the shipped binary, including any this release changed.",
+    "No commit hash, merge commit or pull-request title remains.",
+)
 COMMIT_IDENTITY = (
     "-c",
     "user.name=github-actions[bot]",
@@ -130,13 +157,57 @@ def previous_tag(version):
     return previous
 
 
+def capability(scope):
+    """Render a conventional-commit scope as a readable capability name."""
+    words = [word for word in re.split(r"[^0-9A-Za-z]+", scope) if word]
+    if not words:
+        return "General"
+    first = words[0][:1].upper() + words[0][1:]
+    return " ".join([first, *(word.lower() for word in words[1:])])
+
+
+def note_group(subject):
+    """Map one commit subject to its note section and capability, without the subject."""
+    match = CONVENTIONAL_SUBJECT.match(subject)
+    kind = match.group("kind") if match else ""
+    scope = (match.group("scope") or "") if match else ""
+    for section, kinds in NOTE_SECTIONS:
+        if kind in kinds:
+            return section, capability(scope) if scope else "General"
+    return "Maintenance", ""
+
+
 def release_notes(name, version):
-    """Render reviewed notes from the commits since the previous local tag."""
+    """Render a review draft grouped by capability instead of a list of commits.
+
+    Merge commits are dropped and no commit subject, hash or pull-request title is
+    copied into the draft: the file seeds the human-written release description and
+    marks every line the reviewer still has to confirm.
+    """
     previous = previous_tag(version)
     revision = f"v{previous}..HEAD" if previous else "HEAD"
-    changes = git("log", "--pretty=format:- %h %s", revision)
-    body = changes if changes else "No commits since the previous release."
-    return f"# {name} v{version}\n\n## Changes\n\n{body}\n"
+    sections = {}
+    for subject in git("log", "--no-merges", "--pretty=format:%s", revision).splitlines():
+        section, label = note_group(subject)
+        labels = sections.setdefault(section, {})
+        if label:
+            labels.setdefault(label, None)
+    lines = [f"# {name} v{version}", "", NOTE_NOTICE, ""]
+    if not sections:
+        lines.extend([f"No non-merge commit is in {revision}.", ""])
+    for section in NOTE_ORDER:
+        if section not in sections:
+            continue
+        lines.extend([f"## {section}", ""])
+        labels = sections[section]
+        if labels:
+            lines.extend(f"- **{label}.** {NOTE_PROMPTS[section]}" for label in labels)
+        else:
+            lines.append(f"- {NOTE_PROMPTS[section]}")
+        lines.append("")
+    lines.extend(["## Reviewer must confirm", ""])
+    lines.extend(f"- [ ] {check.format(revision=revision)}" for check in NOTE_CHECKS)
+    return "\n".join(lines) + "\n"
 
 
 def bumped_manifest(text, version):

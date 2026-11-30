@@ -90,7 +90,7 @@ if args[:2] == ["pr", "create"]:
         self.assert_command("prepare", stdout="0.1.0\n")
         self.assertEqual(self.versions(), ("0.1.0", "0.1.0"))
         notes = (self.root / "releases/v0.1.0.md").read_text(encoding="utf-8")
-        self.assertEqual(notes, f"# mssql-mcp v0.1.0\n\n## Changes\n\n- {self.sha} feat: first change\n")
+        self.assertEqual(notes, self.expected_draft("0.1.0", "HEAD", [("What you can do", ["General"])]))
         self.assertEqual(self.checked("git", "status", "--short"), "?? releases/")
 
     def test_explicit_version_updates_manifest_and_lock(self):
@@ -239,12 +239,66 @@ if args[:2] == ["pr", "create"]:
         self.checked("git", "add", "later.txt")
         self.checked("git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
                      "commit", "-qm", "feat: second change")
-        sha = self.checked("git", "rev-parse", "--short", "HEAD")
         self.assert_command("prepare", "0.2.0", stdout="0.2.0\n")
         notes = (self.root / "releases/v0.2.0.md").read_text(encoding="utf-8")
-        self.assertEqual(notes, f"# mssql-mcp v0.2.0\n\n## Changes\n\n"
-                                f"- {sha} feat: second change\n")
+        self.assertEqual(notes, self.expected_draft(
+            "0.2.0", "v0.1.0..HEAD", [("What you can do", ["General"])]))
         self.assertEqual(self.versions(), ("0.2.0", "0.2.0"))
+
+    def expected_draft(self, version, revision, groups):
+        prompts = {
+            "What you can do": "TODO: one line on what a user can now do, in behaviour terms.",
+            "Fixes": "TODO: the symptom that is gone and what the tool returns now.",
+        }
+        lines = [
+            f"# mssql-mcp v{version}",
+            "",
+            "<!-- Draft for review: replace every TODO with the shipped behaviour and delete",
+            "this comment before merging. Merge commits and commit hashes are never listed. -->",
+            "",
+        ]
+        for section, labels in groups:
+            lines.extend([f"## {section}", ""])
+            lines.extend(f"- **{label}.** {prompts[section]}" for label in labels)
+            lines.append("")
+        lines.extend([
+            "## Reviewer must confirm",
+            "",
+            f"- [ ] Each capability above shipped in `{revision}`; nothing outside it is claimed.",
+            f"- [ ] Every TODO is replaced and cross-checked with `git log --no-merges {revision}`.",
+            "- [ ] Safety defaults were checked against the shipped binary, including any this release changed.",
+            "- [ ] No commit hash, merge commit or pull-request title remains.",
+        ])
+        return "\n".join(lines) + "\n"
+
+    def test_notes_never_list_merge_commits_or_commit_subjects(self):
+        self.checked("git", "switch", "--quiet", "--create", "fix/branch")
+        (self.root / "branch.txt").write_text("branch\n", encoding="utf-8")
+        self.checked("git", "add", "branch.txt")
+        self.checked("git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                     "commit", "-qm", "fix(routine-definition): serve whole pages")
+        self.checked("git", "switch", "--quiet", "master")
+        (self.root / "main.txt").write_text("main\n", encoding="utf-8")
+        self.checked("git", "add", "main.txt")
+        self.checked("git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                     "commit", "-qm", "feat(approval): ask the client natively")
+        self.checked("git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                     "merge", "--quiet", "--no-ff", "-m",
+                     "Merge pull request #9 from test/fix/branch", "fix/branch")
+        self.assert_command("prepare", stdout="0.1.0\n")
+        notes = (self.root / "releases/v0.1.0.md").read_text(encoding="utf-8")
+        self.assertNotIn("Merge pull request", notes)
+        self.assertNotIn("Merge remote-tracking branch", notes)
+        for commit in self.checked("git", "rev-list", "HEAD").splitlines():
+            self.assertNotIn(commit[:7], notes)
+            self.assertNotIn(commit, notes)
+        for subject in ("feat: first change", "serve whole pages", "ask the client natively"):
+            self.assertNotIn(subject, notes)
+        self.assertIn("## What you can do", notes)
+        self.assertIn("- **Approval.**", notes)
+        self.assertIn("## Fixes", notes)
+        self.assertIn("- **Routine definition.**", notes)
+        self.assertIn("## Reviewer must confirm", notes)
 
 
 if __name__ == "__main__":
