@@ -12,9 +12,9 @@
 //! request is served statelessly, and the rmcp Host and Origin validation stays
 //! enabled: a supplied untrusted `Host` or any supplied `Origin` is refused
 //! because the transport is not a browser CORS endpoint. The transport is also
-//! stateless, so it never offers the native approval prompt: `--trust-elicitation`
-//! is rejected at configuration time for HTTP and mutations fail closed without
-//! the explicit `--yolo` bypass.
+//! stateless, so it never offers the native approval prompt the stdio transport
+//! uses: there is no per-client connection to ask, so mutations fail closed
+//! without the explicit `--yolo` bypass.
 
 use std::io;
 use std::net::SocketAddr;

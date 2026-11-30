@@ -275,7 +275,7 @@ def verify(binary, host, port, reader, writer):
 
     with server(binary, host, port, "mcp_writer", writer, "write", trust=True) as client:
         instructions = client.initialize.get("instructions", "")
-        assert "--trust-elicitation" in instructions and "--yolo" in instructions, instructions
+        assert "elicitation" in instructions and "--yolo" in instructions, instructions
         refused_row = {"table": table, "values": {"id": 1002, "label": "refused", "group_id": 2}}
         client.refused("insert_row", refused_row)
     refusal = next(record for record in audit_calls(client) if record["tool"] == "insert_row")

@@ -24,7 +24,6 @@ Use flags or environment variables. Secrets are environment-only.
 | `MSSQL_PORT` | `--port` | 1–65535; the instance's TCP port | `1433` |
 | `MSSQL_MODE` | `--mode` | `read`, `write`, `both` | `read` |
 | `MSSQL_MCP_YOLO` | `--yolo` | `true` skips the mutation approval prompt (dangerous) | `false` |
-| — | `--trust-elicitation` | stdio only: trust the installed host to reserve the native MCP form prompt for a human | off |
 | `MSSQL_MCP_TRANSPORT` | `--transport` | `stdio`, `http` | `stdio` |
 | `MSSQL_MCP_HTTP_LISTEN` | `--http-listen` | `IP:port` | `127.0.0.1:8765` |
 | `MSSQL_MCP_TOKEN` | — | 32–128 of `A–Z a–z 0–9 - _`; HTTP only | required for `http` |
@@ -35,7 +34,7 @@ Use flags or environment variables. Secrets are environment-only.
 
 **TLS.** Use the hostname in the server certificate. The server verifies certificates against the system trust store by default.
 
-**Access.** `read` exposes the read tools; `write` exposes `insert_row`, `update_rows`, `delete_rows`, `query`, and `explore_schema`; `both` exposes all 15. Updates and deletes require filters and roll back above 100 rows. Mutations and `query` require a human approval that the server obtains itself, before connecting. By default no approval channel is trusted, so they fail closed with `approval_unavailable`; on stdio, `--trust-elicitation` opts into the native form prompt for an installed host that reserves it for a human, and HTTP never offers it. `--yolo` skips the question and is audited. An approval is never a tool argument. Grant the login only the SQL Server permissions it needs.
+**Access.** `read` exposes the read tools; `write` exposes `insert_row`, `update_rows`, `delete_rows`, `query`, and `explore_schema`; `both` exposes all 15. Updates and deletes require filters and roll back above 100 rows. Mutations and `query` require a human approval that the server obtains itself, before connecting. On stdio the server asks the client for its native MCP form prompt, with no extra server configuration; the host must actually render the claimed channel; the client's form capability is read from its `initialize` handshake or from the per-request client capabilities `_meta` that a 2026-07-28 client sends instead, and a client that claims neither is refused with `approval_unavailable`. A connection that negotiated 2026-07-28 or later is asked inside the `tools/call` result — `resultType: input_required` with an opaque `requestState` — because that revision dropped server-to-client requests. HTTP never offers the prompt. `--yolo` skips the question and is audited. An approval is never a tool argument. Grant the login only the SQL Server permissions it needs.
 
 Validate without connecting: `mssql-mcp --check-config`. All flags: `mssql-mcp --help`.
 
@@ -199,23 +198,64 @@ Check the database before retrying a failed batch: earlier statements may have c
 
 ## Human approval for mutations
 
-Mutations and `query` run only after a human approval the server obtains itself. **By default no approval channel is trusted**, so these tools refuse before opening a connection with `code: approval_unavailable` and `mutation_outcome: not_attempted`. The refusal offers no token and no decision argument: an approval is never a tool argument, so the model cannot answer its own question.
+Unless the operator enables `--yolo`, mutations and `query` require an explicit confirmation from the connected client. On stdio the server asks the client for its native form prompt, with **no extra server configuration**; the host must actually render the claimed channel; on a connection that negotiated 2026-07-28 or later it asks through the tool result instead, which the client answers by retrying the call. A client that offers no prompt refuses before opening a connection with `code: approval_unavailable` and `mutation_outcome: not_attempted`. The refusal offers no token and no decision argument: an approval is never a tool argument, and the client must keep protocol-level replies out of model control.
 
-### Trusting the native prompt on stdio
+### Client capability resolution
 
-`--trust-elicitation` opts in, and only for the stdio transport. The server then sends a native MCP form elicitation for each prepared operation: a table mutation names the tool, the escaped target schema and table, the exact JSON-typed values it writes and the exact equality-filter values it matches (filters are joined with `AND`, and JSON null means SQL NULL); `query` shows the exact batch. The installed host must display that form to the human and keep it out of logs, transcripts visible to the model, and tool results; the server never copies values or filters into audit lines or error messages. The call runs only when all of these hold:
+Channel selection uses protocol and capability claims, never client names. Legacy sessions use only the original negotiated handshake; conflicting request versions are refused. Revisions before 2025-06-18 have no elicitation channel. On 2026-07-28 connections the claim must come from each request. Both `elicitation: {"form": {}}` and `elicitation: {}` declare form support ([MCP elicitation capabilities](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation#capabilities)). URL-only elicitation is not a form channel. Unknown protocol or no applicable form claim fails closed. A decline is final: the server never retries it through another channel.
 
-1. The operator started a stdio server with `--trust-elicitation`.
-2. The client advertised native form elicitation.
-3. The human answered that prompt with an explicit confirmation.
+The following host observations were supplied for this change; they are not new end-to-end verification:
 
-Declining, cancelling, an empty answer, a timeout or a transport failure refuses with `approval_denied` or `approval_unavailable`; nothing reaches SQL Server. A capability advertisement alone is not authorization: without the flag the server neither prompts nor connects.
+| Host | Observed behavior | Server outcome |
+| --- | --- | --- |
+| OpenCode 2.4.2 | 2026-07-28, native multi-round form without config | `input_required` round |
+| Codex CLI 0.172 | 2025-06-18, advertises form, declines pushed elicitation; TUI behind a host feature flag | Pushed form; decline means `approval_denied` |
+| Pi 1.7.0 | No elicitation support | `approval_unavailable` |
+| Claude Code | Supports native elicitation; [current stdio clients can also negotiate 2026-07-28](https://code.claude.com/docs/en/mcp#mcp-client-runtimes) | Pushed form on legacy; round on modern with a form claim |
+| Google Antigravity | 2026-07-28 reported; form claim and rendering unverified | Round if the request claims form; otherwise unavailable |
 
-The protocol cannot attest that a host handed its prompt to a human; a host can advertise elicitation and answer its own question. Only enable this flag for an installed host that isolates that confirmation from the model, never for a host the model can drive.
+The server cannot enable a host's hidden UI or manufacture a human channel where none exists. Unlisted clients follow exactly the same policy. Capability claims establish only a possible channel, not that a human saw the question.
+
+### The native prompt on stdio
+
+On the stdio transport the server obtains a native MCP form elicitation for each prepared operation, with no extra server flag: a table mutation names the tool, the escaped target schema and table, the exact JSON-typed values it writes and the exact equality-filter values it matches (filters are joined with `AND`, and JSON null means SQL NULL); `query` shows the exact batch. The installed host must display that form to the human and keep it out of logs, transcripts visible to the model, and tool results; the server never copies values or filters into audit lines or error messages. The 2026-07-28 channel is the one exception to the tool-result rule, because the question travels in the result itself: it names only what that call already supplied, and a host must still render it for the human instead of treating it as data for the model. The call runs only when all of these hold:
+
+1. The server runs the stdio transport.
+2. The client claimed native form elicitation, in its `initialize` handshake for a legacy session, or in the `io.modelcontextprotocol/clientCapabilities` field of each request's own `_meta` for 2026-07-28 or later. These sources are not merged; an unknown protocol or a missing claim for that era is unavailable.
+3. The human answered that question with an explicit confirmation.
+
+The question reaches the client over one of two channels, decided by the protocol version the connection negotiated, and the answer decides the call the same way on both:
+
+- **Older than 2026-07-28:** the server sends a server-to-client `elicitation/create` request and the client answers it. That request declares the connection's negotiated protocol version in its `_meta` (`io.modelcontextprotocol/protocolVersion`), so a strict client that only serves requests belonging to its own era still accepts it.
+- **2026-07-28 or later:** that revision removed server-to-client requests from `tools/call`, so the server answers the call itself and the client retries it. See below.
+
+### Multi Round-Trip Requests on 2026-07-28
+
+A connection that negotiated 2026-07-28 or later gets no server-to-client request, which it would drop. Instead the `tools/call` result is an `input_required` continuation:
+
+```json
+{"resultType":"input_required",
+ "inputRequests":{"approval-<hex>":{"method":"elicitation/create",
+   "params":{"mode":"form","message":"Approve …","requestedSchema":{"type":"object","properties":{"confirm":{"type":"boolean"}},"required":["confirm"]}}}},
+ "requestState":"<opaque>"}
+```
+
+The client shows that form, then retries the same call with the answer under the same key and the state echoed verbatim:
+
+```json
+{"name":"update_rows","arguments":{…},"requestState":"<opaque>",
+ "inputResponses":{"approval-<hex>":{"action":"accept","content":{"confirm":true}}}}
+```
+
+The state is an opaque 256-bit handle held server-side, bound to that tool and those canonical arguments, answerable once, and expiring with the same 120 s window as the prompt. A connection holds at most 64 unanswered rounds; when that cap is reached after expired rounds are dropped, a new mutation is refused with `approval_unavailable` instead of growing the store. An unknown, expired, reused or differently bound state, an answer under another key, extra answers, a decline, a cancel, `accept` without `content.confirm: true`, or a missing answer all refuse with `approval_denied` and `mutation_outcome: not_attempted`; nothing reaches SQL Server. A host that renders both buttons as `action: "accept"` — opencode 2.4.2 does — therefore cannot approve a refusal, because only the typed `confirm` value decides. A retry for the matching operation that withdraws its form claim consumes the state and returns `approval_unavailable`. The pending round itself runs nothing and records no `tool_call` line; the retry records the decision.
+
+Declining, cancelling, an empty answer, a timeout or a transport failure refuses with `approval_denied` or `approval_unavailable`; nothing reaches SQL Server. A capability claim alone is not authorization: the server asks only when the client claims form elicitation in one of those two places, and a refusal to answer never runs the statement.
+
+The protocol cannot attest that a host handed its prompt to a human: a host can claim elicitation and answer its own question. Use a client that isolates that confirmation from the model, and prefer `--yolo` on a disposable database over a client you do not trust to ask. The same limit is sharper on this channel: the state travels inside the tool result, so a host that forwards round fields to the model hands it the retry, and the model can approve its own call with `inputResponses` and that state without any human seeing the question. Approval here is only as strong as the host's isolation of the retry.
 
 ### HTTP
 
-The HTTP transport is stateless: there is no per-client connection to prompt, so it never offers native approval. The `--transport http --trust-elicitation` combination is rejected at configuration time. HTTP mutations require the explicit `--yolo` bypass.
+The HTTP transport is stateless: there is no per-client connection to prompt, so it never offers native approval. HTTP mutations require the explicit `--yolo` bypass.
 
 ### Explicit bypass
 
@@ -264,8 +304,8 @@ Tool errors return `isError`, readable `content[0].text`, and `structuredContent
 | `invalid_input` | a validated field was rejected | `not_attempted` |
 | `object_not_found` | a requested catalog object is missing or not visible | omitted |
 | `definition_unavailable` | `sys.sql_modules.definition` is NULL, or the login lacks `VIEW DEFINITION` | omitted |
-| `approval_denied` | the human declined or cancelled, the prompt timed out, or the answer was not an explicit confirmation | `not_attempted` |
-| `approval_unavailable` | no trusted human approval channel is available: the default, the HTTP transport, a missing form capability, or a failed prompt | `not_attempted` |
+| `approval_denied` | the human declined or cancelled, the prompt timed out, the answer was not an explicit confirmation, or a retried `requestState` was unknown, expired, reused or bound to another call | `not_attempted` |
+| `approval_unavailable` | no human approval prompt is available: the HTTP transport, a client without the form capability, or a failed prompt | `not_attempted` |
 | `database_busy` | four operations already active | `not_attempted` |
 | `connection_failed` | TCP, TLS or login failed before any statement | `not_attempted` |
 | `authentication_unavailable` | mode missing from this build or platform | `not_attempted` |

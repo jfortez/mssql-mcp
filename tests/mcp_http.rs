@@ -339,7 +339,7 @@ fn mutations_fail_closed_over_http_without_yolo() {
     assert_eq!(error["retryable"], false, "{result}");
     assert!(
         error["action"].as_str().is_some_and(
-            |action| action.contains("--trust-elicitation") && action.contains("--yolo")
+            |action| action.contains("elicitation") && action.contains("--yolo")
         ),
         "the refusal must name the operator choices: {result}"
     );
@@ -1007,4 +1007,51 @@ fn read_chunked(reader: &mut impl BufRead) -> io::Result<Vec<u8>> {
         reader.read_line(&mut terminator)?;
     }
     Ok(body)
+}
+
+/// HTTP is stateless, so a client that advertises form elicitation still gets no
+/// prompt: removing the opt-in flag changed nothing for this transport.
+#[test]
+fn an_eliciting_http_client_is_still_refused_without_yolo() {
+    use std::time::{Duration, Instant};
+    let daemon = Daemon::start("write");
+    let started = Instant::now();
+    let initialized = send(
+        daemon.addr,
+        authorized(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {"elicitation": {}},
+                "clientInfo": {"name": "eliciting-http-client", "version": "0.1.0"}
+            }
+        })),
+    );
+    assert_eq!(initialized.status, 200, "{}", initialized.text());
+    let response = send(
+        daemon.addr,
+        authorized(tools_call_with(
+            2,
+            "delete_rows",
+            json!({"table": {"name": "Items"}, "filters": {"id": 1}}),
+        )),
+    );
+    assert_eq!(response.status, 200, "{}", response.text());
+    let result = response.json()["result"].clone();
+    let error = &result["structuredContent"];
+    assert_eq!(error["code"], "approval_unavailable", "{result}");
+    assert_eq!(error["mutation_outcome"], "not_attempted", "{result}");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the stateless transport must refuse instead of waiting for the prompt timeout"
+    );
+    let reply = result.to_string();
+    for relay in ["approval_token", "approval_decision", "approval_required"] {
+        assert!(
+            !reply.contains(relay),
+            "no model-callable answer over HTTP: {reply}"
+        );
+    }
 }

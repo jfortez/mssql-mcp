@@ -1,19 +1,19 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use rmcp::Peer;
 use rmcp::ServerHandler;
 use rmcp::handler::server::common::schema_for_input;
 use rmcp::model::{
     CallToolRequestMethod, CallToolRequestParams, CallToolResponse, CallToolResult, ConstString,
-    ContentBlock, ErrorCode, Implementation, JsonObject, ListToolsResult, PaginatedRequestParams,
-    ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
+    ContentBlock, ErrorCode, Implementation, InitializeRequestParams, InitializeResult,
+    InputRequiredResult, InputResponses, JsonObject, ListToolsResult, PaginatedRequestParams,
+    ProtocolVersion, RequestMetaObject, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
 };
 use rmcp::service::{ElicitationMode, RequestContext, RoleServer, ServerInitializeError};
 use rmcp::transport::async_rw::AsyncRwTransport;
 use serde_json::{Value, json};
 
-use crate::approval::{self, Approves, Decision, Subject};
+use crate::approval::{self, Approves, Channel, Decision, Pending, Subject};
 use crate::audit::{self, Scope, Status};
 use crate::catalog::{
     DependencyColumns, ObjectDependencies, RoutineDefinition, SchemaMap, SearchObjects, TableStats,
@@ -68,11 +68,11 @@ const ROLLBACK_ACTION: &str = "narrow the filters so at most 100 rows change, th
 const APPROVAL_ACTION: &str =
     "accept the approval prompt for the mutation, or start the server with --yolo";
 const APPROVAL_UNAVAILABLE_ACTION: &str = concat!(
-    "start the server with --trust-elicitation on an installed host that reserves the MCP ",
-    "form prompt for a human, then retry; or start the server with --yolo"
+    "use a client that renders the native MCP form elicitation prompt for the human, then ",
+    "retry; or start the server with --yolo"
 );
 const APPROVAL_UNAVAILABLE_MESSAGE: &str =
-    "no trusted human approval channel is available for this mutation; nothing was executed";
+    "no human approval prompt is available for this mutation; nothing was executed";
 /// Discovery text advertised in `initialize` so a client learns why a mutation
 /// needs an answer and how it is asked for before it tries one. It only
 /// describes the gate: it never changes which tools are listed or whether
@@ -80,14 +80,18 @@ const APPROVAL_UNAVAILABLE_MESSAGE: &str =
 const INSTRUCTIONS: &str = concat!(
     "This server runs T-SQL against one configured SQL Server login. ",
     "insert_row, update_rows, delete_rows and query never run without a human approval that ",
-    "the server itself obtains: by default no approval channel is trusted, so they refuse with ",
-    "approval_unavailable and mutation_outcome not_attempted before any connection is opened. ",
-    "On stdio, start the server with --trust-elicitation only when the installed host reserves ",
-    "the native MCP form prompt for a human and isolates that confirmation from the model; the ",
-    "host must advertise form elicitation and explicitly confirm each prepared operation. The ",
-    "HTTP transport is stateless and never offers that prompt. The model cannot supply an ",
-    "approval as a tool argument. Start the server with --yolo (or MSSQL_MCP_YOLO=true) only ",
-    "when the operator has chosen to bypass that question. Read mode exposes only read tools: ",
+    "the server itself obtains: on stdio they ask the client for its native MCP form prompt, ",
+    "which the host must actually render for a human. The server requires no extra configuration. The client's form elicitation ",
+    "capability is read from the initialize handshake for legacy sessions, or from the per-request ",
+    "io.modelcontextprotocol/clientCapabilities _meta that a 2026-07-28 client sends instead; ",
+    "a client without a form claim for its protocol era is refused with approval_unavailable and mutation_outcome ",
+    "not_attempted before any connection is opened. A connection that negotiated 2026-07-28 or ",
+    "later is never sent a server-to-client request: the call itself is answered with ",
+    "resultType input_required carrying the same form and an opaque requestState, and the client ",
+    "retries that call with inputResponses and the state. The HTTP transport is stateless and ",
+    "never offers that prompt. The model cannot supply an approval as a tool argument. Start the ",
+    "server with --yolo (or MSSQL_MCP_YOLO=true) only when the operator has chosen to bypass ",
+    "that question. Read mode exposes only read tools: ",
     "list_tables, describe_table, select_rows, explore_schema, schema_map, object_dependencies, ",
     "routine_definition, dependency_columns, search_objects, table_stats and sample_rows."
 );
@@ -442,6 +446,22 @@ struct GateCall<'a> {
     scope: Option<Scope<'a>>,
 }
 
+/// What a `tools/call` request echoes back from an earlier round. A legacy
+/// client sends neither field.
+#[derive(Default)]
+struct Continuation {
+    request_state: Option<String>,
+    responses: Option<InputResponses>,
+}
+
+/// Where a gated call stopped before running anything.
+enum ApprovalStop {
+    /// The call is refused; this is the result the client receives.
+    Refused(CallToolResult),
+    /// A 2026-07-28 client must answer this round and retry with its state.
+    InputRequired(InputRequiredResult),
+}
+
 /// Audit fact of one approval decision.
 #[derive(Clone, Copy, Debug)]
 struct Approval {
@@ -468,9 +488,14 @@ pub struct McpServer {
     database: Database,
     mode: Mode,
     yolo: bool,
-    /// Set only when the operator trusted a stdio host and the transport can
-    /// carry a per-client prompt. The HTTP transport never sets it.
+    /// Set on the stdio transport, which can carry a per-client prompt. The
+    /// stateless HTTP transport never sets it.
     trust_elicitation: bool,
+    /// Rounds a 2026-07-28 client has not answered yet: one per connection, so
+    /// a state can only ever be redeemed where it was issued.
+    pending: Pending,
+    /// Immutable on stdio; HTTP never shares handshake authority across clients.
+    handshake: OnceLock<Channel>,
     tools: Vec<Tool>,
 }
 
@@ -478,7 +503,7 @@ impl McpServer {
     pub fn new(settings: Settings, trust_elicitation: bool) -> Result<Self, &'static str> {
         let mode = settings.mode;
         let yolo = settings.yolo;
-        // Configuration rejects the flag for HTTP; this second check keeps a
+        // Independently enforce the transport boundary so that a
         // stateless server from ever treating a request as promptable.
         let trust_elicitation = trust_elicitation && settings.transport == Transport::Stdio;
         let database = Database::new(Arc::new(settings));
@@ -488,6 +513,8 @@ impl McpServer {
             mode,
             yolo,
             trust_elicitation,
+            pending: Pending::default(),
+            handshake: OnceLock::new(),
             tools,
         })
     }
@@ -496,36 +523,41 @@ impl McpServer {
         &self,
         tool: Known,
         arguments: JsonObject,
+        continued: &Continuation,
         context: &RequestContext<RoleServer>,
         started: Instant,
         prepare: impl FnOnce(&T) -> Result<Statement, &'static str>,
-    ) -> CallToolResult
+    ) -> CallToolResponse
     where
         T: serde::de::DeserializeOwned + Scoped + Approves + Send,
     {
         let name = tool.name();
-        let input = match serde_json::from_value(Value::Object(arguments)) {
+        let input = match serde_json::from_value(Value::Object(arguments.clone())) {
             Ok(input) => input,
             Err(_) => {
-                return self.failed(
-                    name,
-                    started,
-                    None,
-                    ToolError::invalid_arguments(tool),
-                    None,
-                );
+                return self
+                    .failed(
+                        name,
+                        started,
+                        None,
+                        ToolError::invalid_arguments(tool),
+                        None,
+                    )
+                    .into();
             }
         };
         let statement = match prepare(&input) {
             Ok(statement) => statement,
             Err(message) => {
-                return self.failed(
-                    name,
-                    started,
-                    None,
-                    ToolError::invalid_input(tool, message),
-                    None,
-                );
+                return self
+                    .failed(
+                        name,
+                        started,
+                        None,
+                        ToolError::invalid_input(tool, message),
+                        None,
+                    )
+                    .into();
             }
         };
         let mutation = statement.mutation;
@@ -541,26 +573,34 @@ impl McpServer {
                         started,
                         scope: Some(scope),
                     };
-                    match self.approve(call, context).await {
+                    match self
+                        .approve(call, continued, &approval::canonical(&arguments), context)
+                        .await
+                    {
                         Ok(approval) => Some(approval),
-                        Err(result) => return result,
+                        Err(ApprovalStop::Refused(result)) => return result.into(),
+                        Err(ApprovalStop::InputRequired(round)) => {
+                            return CallToolResponse::InputRequired(round);
+                        }
                     }
                 }
                 None => {
                     let error = ToolError::approval_unavailable();
-                    return self.failed(
-                        name,
-                        started,
-                        Some(scope),
-                        error,
-                        Some(Approval::audited(Decision::Unavailable.audit_name())),
-                    );
+                    return self
+                        .failed(
+                            name,
+                            started,
+                            Some(scope),
+                            error,
+                            Some(Approval::audited(Decision::Unavailable.audit_name())),
+                        )
+                        .into();
                 }
             }
         } else {
             None
         };
-        match self.database.execute(statement).await {
+        let result = match self.database.execute(statement).await {
             Ok(Outcome::Read(read)) => {
                 self.record(
                     Some(name),
@@ -625,55 +665,128 @@ impl McpServer {
                 ToolError::from_database(error, mutation),
                 approval,
             ),
-        }
+        };
+        result.into()
     }
 
     /// The one gate that decides whether a mutation may run. `--yolo` bypasses
-    /// it. Every other call needs the operator's trusted stdio host and the
-    /// client's native form elicitation; the human's explicit confirmation for
-    /// this prepared operation is the only answer that runs anything. Every
-    /// other combination is refused before connecting.
+    /// it. Every other call needs the client's native form elicitation on the
+    /// stdio transport; the human's explicit confirmation for this prepared
+    /// operation is the only answer that runs anything. Every other combination
+    /// is refused before connecting.
+    ///
+    /// Two channels carry that same question. A connection that negotiated
+    /// 2026-07-28 or later cannot receive a server-to-client request, so its
+    /// call is answered with a round it retries ([`ApprovalStop::InputRequired`]);
+    /// an older connection keeps the push prompt.
     async fn approve(
         &self,
         call: GateCall<'_>,
+        continued: &Continuation,
+        canonical: &str,
         context: &RequestContext<RoleServer>,
-    ) -> Result<Approval, CallToolResult> {
+    ) -> Result<Approval, ApprovalStop> {
         if self.yolo {
             return Ok(Approval::audited(Decision::Yolo.audit_name()));
         }
-        if !self.trust_elicitation || !elicitation_supported(&context.peer) {
-            return Err(self.unavailable(call));
-        }
-        let decision = tokio::select! {
-            decision = approval::gate(&context.peer, call.subject) => decision,
-            _ = context.ct.cancelled() => {
-                return Err(self.failed(
-                    call.tool,
-                    call.started,
-                    call.scope,
-                    ToolError::approval_denied(),
-                    Some(Approval::audited(Decision::Denied.audit_name())),
-                ));
+        let channel = match self.handshake.get() {
+            Some(Channel::PushedForm(version))
+                if context
+                    .meta
+                    .get("io.modelcontextprotocol/protocolVersion")
+                    .is_none_or(|raw| raw.as_str() == Some(version.as_str())) =>
+            {
+                Channel::PushedForm(version.clone())
             }
+            Some(_) => Channel::Unavailable,
+            None => Channel::resolve(
+                self.trust_elicitation,
+                context.meta.protocol_version(),
+                false,
+                claims_form_elicitation(&context.meta),
+            ),
+        };
+        let decision = match (
+            channel,
+            continued.request_state.as_deref(),
+            continued.responses.as_ref(),
+        ) {
+            (Channel::Unavailable, state, _) => {
+                // Withdrawing a capability cannot keep an answered round live.
+                if let Some(state) = state {
+                    self.pending.claim(call.tool, canonical, state);
+                }
+                return Err(self.unavailable(call));
+            }
+            (Channel::RoundTripForm(_), Some(state), responses) => {
+                self.complete_round(call.tool, state, responses, canonical)
+            }
+            (Channel::RoundTripForm(version), None, None) => {
+                return Err(self.open_round(call, canonical, version));
+            }
+            (Channel::PushedForm(version), None, None) => tokio::select! {
+                decision = approval::gate(&context.peer, call.subject, Some(version)) => decision,
+                _ = context.ct.cancelled() => Decision::Denied,
+            },
+            _ => Decision::Denied,
         };
         if context.ct.is_cancelled() {
-            return Err(self.failed(
-                call.tool,
-                call.started,
-                call.scope,
-                ToolError::approval_denied(),
-                Some(Approval::audited(decision.audit_name())),
-            ));
+            return Err(self.refused(call, Decision::Denied));
         }
         if decision.permitted() {
             return Ok(Approval::audited(decision.audit_name()));
         }
+        Err(self.refused(call, decision))
+    }
+
+    /// Ask a 2026-07-28 client for the human's answer inside the tool result:
+    /// the same question the push prompt carries, plus the state that binds the
+    /// retry to this prepared operation. The round is registered before it
+    /// leaves, so the only retry it can ever match is this operation's.
+    fn open_round(
+        &self,
+        call: GateCall<'_>,
+        canonical: &str,
+        version: ProtocolVersion,
+    ) -> ApprovalStop {
+        match self
+            .pending
+            .open(call.tool, canonical, call.subject, version)
+        {
+            Some(round) => ApprovalStop::InputRequired(round),
+            None => self.unavailable(call),
+        }
+    }
+
+    /// Judge a retry: the state must name a live round for exactly this tool and
+    /// these canonical arguments, it is consumed here, and only an `accept`
+    /// whose typed content is `confirm: true` runs the mutation. Every other
+    /// answer — a bare accept, a decline, a cancel, a missing or extra response,
+    /// or a state that does not bind — is a refusal.
+    fn complete_round(
+        &self,
+        tool: &'static str,
+        state: &str,
+        responses: Option<&InputResponses>,
+        canonical: &str,
+    ) -> Decision {
+        let Some(key) = self.pending.claim(tool, canonical, state) else {
+            return Decision::Denied;
+        };
+        responses.map_or(Decision::Denied, |responses| {
+            approval::answer(responses, &key)
+        })
+    }
+
+    /// Refusal of a mutation the human did not confirm. Nothing has reached SQL
+    /// Server and the decision is recorded.
+    fn refused(&self, call: GateCall<'_>, decision: Decision) -> ApprovalStop {
         let error = if decision == Decision::Denied {
             ToolError::approval_denied()
         } else {
             ToolError::approval_unavailable()
         };
-        Err(self.failed(
+        ApprovalStop::Refused(self.failed(
             call.tool,
             call.started,
             call.scope,
@@ -682,16 +795,16 @@ impl McpServer {
         ))
     }
 
-    /// Refusal of a mutation that has no trusted human channel. Nothing has
+    /// Refusal of a mutation that has no human channel to ask. Nothing has
     /// reached SQL Server and no model-callable answer exists.
-    fn unavailable(&self, call: GateCall<'_>) -> CallToolResult {
-        self.failed(
+    fn unavailable(&self, call: GateCall<'_>) -> ApprovalStop {
+        ApprovalStop::Refused(self.failed(
             call.tool,
             call.started,
             call.scope,
             ToolError::approval_unavailable(),
             Some(Approval::audited(Decision::Unavailable.audit_name())),
-        )
+        ))
     }
 
     /// One raw batch: approval always precedes the connection and the question
@@ -699,43 +812,53 @@ impl McpServer {
     async fn query(
         &self,
         arguments: JsonObject,
+        continued: &Continuation,
         context: &RequestContext<RoleServer>,
         started: Instant,
-    ) -> CallToolResult {
+    ) -> CallToolResponse {
         let name = Known::Query.name();
+        // One batch can be large, so the binding is taken before the arguments
+        // move into the input instead of cloning them.
+        let canonical = approval::canonical(&arguments);
         let input = match serde_json::from_value::<Query>(Value::Object(arguments)) {
             Ok(input) => input,
             Err(_) => {
-                return self.failed(
-                    name,
-                    started,
-                    None,
-                    ToolError::invalid_arguments(Known::Query),
-                    None,
-                );
+                return self
+                    .failed(
+                        name,
+                        started,
+                        None,
+                        ToolError::invalid_arguments(Known::Query),
+                        None,
+                    )
+                    .into();
             }
         };
         let statement = match input.prepare() {
             Ok(statement) => statement,
             Err(message) => {
-                return self.failed(
-                    name,
-                    started,
-                    None,
-                    ToolError::invalid_input(Known::Query, message),
-                    None,
-                );
+                return self
+                    .failed(
+                        name,
+                        started,
+                        None,
+                        ToolError::invalid_input(Known::Query, message),
+                        None,
+                    )
+                    .into();
             }
         };
         let Some(subject) = input.approval() else {
             let error = ToolError::approval_unavailable();
-            return self.failed(
-                name,
-                started,
-                None,
-                error,
-                Some(Approval::audited(Decision::Unavailable.audit_name())),
-            );
+            return self
+                .failed(
+                    name,
+                    started,
+                    None,
+                    error,
+                    Some(Approval::audited(Decision::Unavailable.audit_name())),
+                )
+                .into();
         };
         let call = GateCall {
             tool: name,
@@ -743,11 +866,14 @@ impl McpServer {
             started,
             scope: None,
         };
-        let approval = match self.approve(call, context).await {
+        let approval = match self.approve(call, continued, &canonical, context).await {
             Ok(approval) => approval,
-            Err(result) => return result,
+            Err(ApprovalStop::Refused(result)) => return result.into(),
+            Err(ApprovalStop::InputRequired(round)) => {
+                return CallToolResponse::InputRequired(round);
+            }
         };
-        match self.database.execute(statement).await {
+        let result = match self.database.execute(statement).await {
             Ok(Outcome::Read(read)) => {
                 self.record(
                     Some(name),
@@ -796,7 +922,8 @@ impl McpServer {
                 ToolError::from_database(error, true),
                 Some(approval),
             ),
-        }
+        };
+        result.into()
     }
 
     /// Read-only catalog tree: no approval and no arbitrary SQL, available in
@@ -916,15 +1043,66 @@ impl McpServer {
     }
 }
 
-/// Native form elicitation is necessary but not sufficient: the operator also
-/// has to trust this host, because the protocol cannot attest that a host hands
-/// its prompt to a human instead of answering it itself.
-fn elicitation_supported(peer: &Peer<RoleServer>) -> bool {
-    peer.supported_elicitation_modes()
-        .contains(&ElicitationMode::Form)
+/// Whether this request's own `_meta` claims the native form prompt.
+///
+/// A 2026-07-28 client never sends `initialize`: it repeats
+/// `io.modelcontextprotocol/clientCapabilities` in the `_meta` of every request,
+/// `tools/call` included. That is a capability claim, not an authorization, so
+/// it only makes the prompt possible. Absent, null, empty or wrongly typed
+/// metadata decodes to `None` and claims nothing.
+fn claims_form_elicitation(meta: &RequestMetaObject) -> bool {
+    let Some(modes) = meta
+        .get("io.modelcontextprotocol/clientCapabilities")
+        .and_then(|caps| caps.get("elicitation"))
+        .and_then(Value::as_object)
+    else {
+        return false;
+    };
+    // The standard's empty object is shorthand for form, not a missing claim.
+    modes.is_empty()
+        || (modes.get("form").is_some_and(Value::is_object)
+            && meta
+                .client_capabilities()
+                .and_then(|caps| caps.elicitation)
+                .and_then(|modes| modes.form)
+                .is_some())
 }
 
 impl ServerHandler for McpServer {
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<InitializeResult, rmcp::ErrorData> {
+        let result = self.negotiate_initialize(&request)?;
+        if self.trust_elicitation {
+            // serve_server seeds peer_info only for a real stdio handshake.
+            // Its default handler would overwrite that info on a later initialize.
+            if context.peer.peer_info().is_none()
+                || self
+                    .handshake
+                    .set(Channel::resolve(
+                        true,
+                        Some(result.protocol_version.clone()),
+                        context
+                            .peer
+                            .supported_elicitation_modes()
+                            .contains(&ElicitationMode::Form),
+                        false,
+                    ))
+                    .is_err()
+            {
+                return Err(rmcp::ErrorData::invalid_request(
+                    "initialize is not available on an established connection",
+                    None,
+                ));
+            }
+        } else {
+            context.peer.set_peer_info(request);
+        }
+        Ok(result)
+    }
+
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(
@@ -952,7 +1130,7 @@ impl ServerHandler for McpServer {
 
     async fn call_tool(
         &self,
-        request: CallToolRequestParams,
+        mut request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
         let started = Instant::now();
@@ -976,39 +1154,66 @@ impl ServerHandler for McpServer {
             return Ok(self.failed(tool.name(), started, None, error, None).into());
         }
 
+        let continuation = Continuation {
+            request_state: request.request_state.take(),
+            responses: request.input_responses.take(),
+        };
         let arguments = request.arguments.unwrap_or_default();
         let result = match tool {
             Known::ListTables => {
-                self.invoke(tool, arguments, &context, started, |input: &ListTables| {
-                    input.prepare()
-                })
+                self.invoke(
+                    tool,
+                    arguments,
+                    &continuation,
+                    &context,
+                    started,
+                    |input: &ListTables| input.prepare(),
+                )
                 .await
             }
-            Known::DescribeTable => self.describe_table(arguments, started).await,
-            Known::SelectRows => self.select_rows(arguments, started).await,
+            Known::DescribeTable => self.describe_table(arguments, started).await.into(),
+            Known::SelectRows => self.select_rows(arguments, started).await.into(),
             Known::InsertRow => {
-                self.invoke(tool, arguments, &context, started, |input: &InsertRow| {
-                    input.prepare()
-                })
+                self.invoke(
+                    tool,
+                    arguments,
+                    &continuation,
+                    &context,
+                    started,
+                    |input: &InsertRow| input.prepare(),
+                )
                 .await
             }
             Known::UpdateRows => {
-                self.invoke(tool, arguments, &context, started, |input: &UpdateRows| {
-                    input.prepare()
-                })
+                self.invoke(
+                    tool,
+                    arguments,
+                    &continuation,
+                    &context,
+                    started,
+                    |input: &UpdateRows| input.prepare(),
+                )
                 .await
             }
             Known::DeleteRows => {
-                self.invoke(tool, arguments, &context, started, |input: &DeleteRows| {
-                    input.prepare()
-                })
+                self.invoke(
+                    tool,
+                    arguments,
+                    &continuation,
+                    &context,
+                    started,
+                    |input: &DeleteRows| input.prepare(),
+                )
                 .await
             }
-            Known::Query => self.query(arguments, &context, started).await,
-            Known::ExploreSchema => self.explore_schema(arguments, started).await,
-            Known::SampleRows => self.sample_rows(arguments, started).await,
-            Known::SchemaMap => {
-                self.catalog_call(
+            Known::Query => {
+                self.query(arguments, &continuation, &context, started)
+                    .await
+            }
+            Known::ExploreSchema => self.explore_schema(arguments, started).await.into(),
+            Known::SampleRows => self.sample_rows(arguments, started).await.into(),
+            Known::SchemaMap => self
+                .catalog_call(
                     tool,
                     arguments,
                     started,
@@ -1016,9 +1221,9 @@ impl ServerHandler for McpServer {
                     |plan| async move { plan.execute(&self.database).await },
                 )
                 .await
-            }
-            Known::ObjectDependencies => {
-                self.catalog_call(
+                .into(),
+            Known::ObjectDependencies => self
+                .catalog_call(
                     tool,
                     arguments,
                     started,
@@ -1026,10 +1231,13 @@ impl ServerHandler for McpServer {
                     |plan| async move { plan.execute(&self.database).await },
                 )
                 .await
-            }
-            Known::RoutineDefinition => self.routine_definition_call(arguments, started).await,
-            Known::DependencyColumns => {
-                self.catalog_call(
+                .into(),
+            Known::RoutineDefinition => self
+                .routine_definition_call(arguments, started)
+                .await
+                .into(),
+            Known::DependencyColumns => self
+                .catalog_call(
                     tool,
                     arguments,
                     started,
@@ -1037,9 +1245,9 @@ impl ServerHandler for McpServer {
                     |plan| async move { plan.execute(&self.database).await },
                 )
                 .await
-            }
-            Known::SearchObjects => {
-                self.catalog_call(
+                .into(),
+            Known::SearchObjects => self
+                .catalog_call(
                     tool,
                     arguments,
                     started,
@@ -1047,9 +1255,9 @@ impl ServerHandler for McpServer {
                     |plan| async move { plan.execute(&self.database).await },
                 )
                 .await
-            }
-            Known::TableStats => {
-                self.catalog_call(
+                .into(),
+            Known::TableStats => self
+                .catalog_call(
                     tool,
                     arguments,
                     started,
@@ -1057,15 +1265,15 @@ impl ServerHandler for McpServer {
                     |plan| async move { plan.execute(&self.database).await },
                 )
                 .await
-            }
+                .into(),
         };
-        Ok(result.into())
+        Ok(result)
     }
 }
 
 pub async fn serve(settings: Settings, trust_elicitation: bool) -> Result<(), String> {
     // The trusted prompt needs a per-client stdio connection. The HTTP
-    // transport is stateless, so configuration rejects the combination and
+    // transport is stateless, so configuration disables elicitation and
     // this mask keeps a daemon from ever trusting a request.
     let trust_elicitation = trust_elicitation && settings.transport == Transport::Stdio;
     audit::startup(
@@ -1347,7 +1555,7 @@ mod tests {
         assert_eq!(json["content"][0]["text"], payload["message"], "{json}");
         assert!(
             payload["action"].as_str().is_some_and(|action| {
-                action.contains("--trust-elicitation") && action.contains("--yolo")
+                action.contains("elicitation") && action.contains("--yolo")
             }),
             "the refusal must name both operator choices: {json}"
         );
@@ -1356,6 +1564,64 @@ mod tests {
                 !json.to_string().contains(relay),
                 "a refusal must not offer a model-callable answer ({relay}): {json}"
             );
+        }
+    }
+
+    /// Only a request `_meta` that really carries the 2026-07-28 capability
+    /// shape counts as a claim. Absent, null, empty or wrongly typed metadata is
+    /// not a capability, and none of it may panic.
+    #[test]
+    fn only_a_well_formed_request_meta_claims_form_elicitation() {
+        let cases = [
+            ("absent", json!({}), false),
+            (
+                "null capabilities",
+                json!({"io.modelcontextprotocol/clientCapabilities": null}),
+                false,
+            ),
+            (
+                "empty capabilities",
+                json!({"io.modelcontextprotocol/clientCapabilities": {}}),
+                false,
+            ),
+            (
+                "capabilities of the wrong type",
+                json!({"io.modelcontextprotocol/clientCapabilities": "elicitation"}),
+                false,
+            ),
+            (
+                "null elicitation",
+                json!({"io.modelcontextprotocol/clientCapabilities": {"elicitation": null}}),
+                false,
+            ),
+            (
+                "empty elicitation",
+                json!({"io.modelcontextprotocol/clientCapabilities": {"elicitation": {}}}),
+                true,
+            ),
+            (
+                "url elicitation only",
+                json!({"io.modelcontextprotocol/clientCapabilities": {"elicitation": {"url": {}}}}),
+                false,
+            ),
+            (
+                "form elicitation",
+                json!({"io.modelcontextprotocol/clientCapabilities": {"elicitation": {"form": {}}}}),
+                true,
+            ),
+            (
+                "the 2026-07-28 request shape",
+                json!({"io.modelcontextprotocol/clientCapabilities": {
+                    "elicitation": {"form": {}, "url": {}},
+                    "roots": {},
+                }}),
+                true,
+            ),
+        ];
+        for (name, value, expected) in cases {
+            let meta = serde_json::from_value::<rmcp::model::RequestMetaObject>(value.clone())
+                .unwrap_or_else(|error| panic!("{name}: request _meta is an object: {error}"));
+            assert_eq!(claims_form_elicitation(&meta), expected, "{name}: {value}");
         }
     }
 }
